@@ -360,8 +360,6 @@ def pay_job(con, client_id, job_id, method, reference=""):
         raise ValueError("This job is already paid.")
     if method not in PAY_METHODS:
         raise ValueError("Choose a payment method.")
-    if method != "Cash" and method not in my_payouts(con, j_fuser(con, j)):
-        raise ValueError(f"The freelancer has not added {method} details. Pick another method or ask in chat.")
     ref = (reference or "").strip()
     if method != "Cash" and len(ref) < 4:
         raise ValueError("Enter the payment reference number (at least 4 characters).")
@@ -429,6 +427,33 @@ def get_delivery(con, user_id, delivery_id):
     if not r["pay_confirmed"]:
         raise ValueError("Waiting for the freelancer to confirm your payment.")
     return d["filename"], bytes(d["data"])
+
+
+def preview_delivery(con, user_id, delivery_id, locked_size=240):
+    """A picture the app can show for an image file, or None for other file types.
+    For a client who has not paid (or whose payment is not confirmed yet) it is a tiny pixelated copy,
+    so they can see roughly what it is but cannot use it. After payment the preview is clearer."""
+    d = con.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+    if not d:
+        return None
+    r = con.execute(_JOB_SELECT + " WHERE j.id=?", (d["job_id"],)).fetchone()
+    if user_id not in (r["client_id"], r["freelancer_user_id"]):
+        return None
+    try:
+        from PIL import Image
+        import io
+        im = Image.open(io.BytesIO(bytes(d["data"]))).convert("RGB")
+    except Exception:
+        return None                                         # not an image (pdf, zip, doc ...)
+    unlocked = user_id == r["freelancer_user_id"] or (r["paid"] and r["pay_confirmed"])
+    if unlocked:
+        im.thumbnail((420, 420))
+    else:
+        im.thumbnail((14, 14))                              # throw away almost all detail
+        im = im.resize((locked_size, max(1, locked_size * im.height // max(im.width, 1))), Image.NEAREST)
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=80)
+    return out.getvalue()
 
 
 def delete_delivery(con, freelancer_user_id, delivery_id):
@@ -501,8 +526,17 @@ def latest_unread(con, user_id):
 
 def notification_snapshot(con, user):
     """What the bell shows: job alerts (new requests / jobs to rate) and unread chat messages."""
+    if user["role"] == "client":          # jobs whose work the client can now download
+        pay = con.execute("SELECT COUNT(*) FROM jobs WHERE client_id=? AND paid=1 AND pay_confirmed=1",
+                          (user["id"],)).fetchone()[0]
+    elif user["role"] == "freelancer":    # payments the freelancer still has to confirm
+        pay = con.execute("SELECT COUNT(*) FROM jobs j JOIN freelancers f ON f.id=j.freelancer_id "
+                          "WHERE f.user_id=? AND j.paid=1 AND j.pay_confirmed=0", (user["id"],)).fetchone()[0]
+    else:
+        pay = 0
     return {"jobs": alert_count(con, user),
-            "messages": sum(unread_by_job(con, user["id"]).values())}
+            "messages": sum(unread_by_job(con, user["id"]).values()),
+            "pay": pay}
 
 
 def notification_count(con, user):
