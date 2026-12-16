@@ -54,6 +54,20 @@ def connect(path=DB_FILE):
         sender_id INTEGER NOT NULL REFERENCES users(id),
         body TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS payout_accounts(
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        method TEXT NOT NULL,
+        account_name TEXT NOT NULL,
+        account_number TEXT NOT NULL,
+        bank_name TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(user_id, method));
+    CREATE TABLE IF NOT EXISTS deliveries(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id INTEGER NOT NULL REFERENCES jobs(id),
+        filename TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        uploaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS chat_reads(
         job_id INTEGER NOT NULL, user_id INTEGER NOT NULL, last_id INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(job_id, user_id));
@@ -65,7 +79,7 @@ def connect(path=DB_FILE):
     have = {r["name"] for r in con.execute("PRAGMA table_info(jobs)")}
     for col, ddl in (("review", "TEXT NOT NULL DEFAULT ''"), ("paid", "INTEGER NOT NULL DEFAULT 0"),
                      ("pay_method", "TEXT NOT NULL DEFAULT ''"), ("pay_ref", "TEXT NOT NULL DEFAULT ''"),
-                     ("paid_at", "TEXT")):
+                     ("paid_at", "TEXT"), ("pay_confirmed", "INTEGER NOT NULL DEFAULT 0")):
         if col not in have:
             con.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
     con.commit()
@@ -287,6 +301,53 @@ def rate_job(con, client_id, job_id, stars, review=""):
 
 
 # ======================= payments (recorded, not processed) =======================
+# ======================= where the freelancer wants to be paid =======================
+ACCOUNT_METHODS = [m for m in PAY_METHODS if m != "Cash"]     # Cash needs no account details
+
+
+def set_payout(con, user_id, method, account_name, account_number, bank_name=""):
+    if method not in ACCOUNT_METHODS:
+        raise ValueError("Choose GCash, Maya or Bank transfer.")
+    name = (account_name or "").strip()
+    num = (account_number or "").strip()
+    bank = (bank_name or "").strip()
+    if len(name) < 2:
+        raise ValueError("Enter the account name.")
+    digits = [c for c in num if c.isdigit()]
+    if not (6 <= len(digits) <= 20) or any(not (c.isdigit() or c in " -") for c in num):
+        raise ValueError("Enter a valid account number (digits only, 6 to 20 numbers).")
+    if method == "Bank transfer" and len(bank) < 2:
+        raise ValueError("Enter the bank name.")
+    con.execute("INSERT OR REPLACE INTO payout_accounts(user_id, method, account_name, account_number, bank_name) "
+                "VALUES(?,?,?,?,?)", (user_id, method, name[:60], num[:30], bank[:40] if method == "Bank transfer" else ""))
+    con.commit()
+
+
+def remove_payout(con, user_id, method):
+    con.execute("DELETE FROM payout_accounts WHERE user_id=? AND method=?", (user_id, method))
+    con.commit()
+
+
+def my_payouts(con, user_id):
+    """The freelancer's own saved accounts: {method: row}."""
+    return {r["method"]: r for r in con.execute("SELECT * FROM payout_accounts WHERE user_id=?", (user_id,))}
+
+
+def payout_for_job(con, client_id, job_id):
+    """Account details a client may see. Only the client of a job the freelancer accepted gets them:
+    they are never shown in search results or on public profiles."""
+    r = con.execute(_JOB_SELECT + " WHERE j.id=?", (job_id,)).fetchone()
+    if not r or r["client_id"] != client_id:
+        raise ValueError("This job is not yours.")
+    if r["status"] not in ("accepted", "done"):
+        raise ValueError("Payment details are shown after the freelancer accepts the job.")
+    return my_payouts(con, r["freelancer_user_id"])
+
+
+def j_fuser(con, j):
+    return con.execute("SELECT user_id FROM freelancers WHERE id=?", (j["freelancer_id"],)).fetchone()[0]
+
+
 def pay_job(con, client_id, job_id, method, reference=""):
     """Client records the payment for a job (amount = the job's budget). SkillLink does not move
     money: it keeps the record so both sides can see the job is paid."""
@@ -299,11 +360,87 @@ def pay_job(con, client_id, job_id, method, reference=""):
         raise ValueError("This job is already paid.")
     if method not in PAY_METHODS:
         raise ValueError("Choose a payment method.")
+    if method != "Cash" and method not in my_payouts(con, j_fuser(con, j)):
+        raise ValueError(f"The freelancer has not added {method} details. Pick another method or ask in chat.")
     ref = (reference or "").strip()
     if method != "Cash" and len(ref) < 4:
         raise ValueError("Enter the payment reference number (at least 4 characters).")
     con.execute("UPDATE jobs SET paid=1, pay_method=?, pay_ref=?, paid_at=CURRENT_TIMESTAMP WHERE id=?",
                 (method, ref[:40], job_id))
+    con.commit()
+
+
+def confirm_payment(con, freelancer_user_id, job_id):
+    """Freelancer confirms the money arrived. Only then can the client download the finished work."""
+    r = con.execute(_JOB_SELECT + " WHERE j.id=?", (job_id,)).fetchone()
+    if not r or r["freelancer_user_id"] != freelancer_user_id:
+        raise ValueError("This job is not yours.")
+    if not r["paid"]:
+        raise ValueError("The client has not recorded a payment yet.")
+    con.execute("UPDATE jobs SET pay_confirmed=1 WHERE id=?", (job_id,))
+    con.commit()
+
+
+# ======================= delivered work (locked until the payment is confirmed) =======================
+MAX_FILE = 5 * 1024 * 1024        # 5 MB per file
+MAX_FILES = 5                     # per job
+
+
+def add_delivery(con, freelancer_user_id, job_id, filename, data):
+    r = con.execute(_JOB_SELECT + " WHERE j.id=?", (job_id,)).fetchone()
+    if not r or r["freelancer_user_id"] != freelancer_user_id:
+        raise ValueError("This job is not yours.")
+    if r["status"] not in ("accepted", "done"):
+        raise ValueError("You can upload work only after you accept the job.")
+    if not data:
+        raise ValueError("The file is empty or could not be read.")
+    if len(data) > MAX_FILE:
+        raise ValueError("The file is too large. The limit is 5 MB.")
+    n = con.execute("SELECT COUNT(*) FROM deliveries WHERE job_id=?", (job_id,)).fetchone()[0]
+    if n >= MAX_FILES:
+        raise ValueError(f"You can upload at most {MAX_FILES} files per job.")
+    name = os.path.basename((filename or "work").replace("\\", "/")).strip()[:80] or "work"
+    con.execute("INSERT INTO deliveries(job_id, filename, size, data) VALUES(?,?,?,?)",
+                (job_id, name, len(data), data))
+    con.commit()
+
+
+def list_deliveries(con, user_id, job_id):
+    """File names and sizes only (never the file itself), visible to both sides of the job."""
+    r = con.execute(_JOB_SELECT + " WHERE j.id=?", (job_id,)).fetchone()
+    if not r or user_id not in (r["client_id"], r["freelancer_user_id"]):
+        raise ValueError("This job is not yours.")
+    return con.execute("SELECT id, filename, size, uploaded_at FROM deliveries WHERE job_id=? ORDER BY id",
+                       (job_id,)).fetchall()
+
+
+def get_delivery(con, user_id, delivery_id):
+    """Returns (filename, bytes). The client gets the file only after the freelancer confirmed the payment."""
+    d = con.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+    if not d:
+        raise ValueError("File not found.")
+    r = con.execute(_JOB_SELECT + " WHERE j.id=?", (d["job_id"],)).fetchone()
+    if user_id == r["freelancer_user_id"]:
+        return d["filename"], bytes(d["data"])
+    if user_id != r["client_id"]:
+        raise ValueError("This file is not yours.")
+    if not r["paid"]:
+        raise ValueError("Pay for this job first to download the work.")
+    if not r["pay_confirmed"]:
+        raise ValueError("Waiting for the freelancer to confirm your payment.")
+    return d["filename"], bytes(d["data"])
+
+
+def delete_delivery(con, freelancer_user_id, delivery_id):
+    d = con.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+    if not d:
+        return
+    r = con.execute(_JOB_SELECT + " WHERE j.id=?", (d["job_id"],)).fetchone()
+    if r["freelancer_user_id"] != freelancer_user_id:
+        raise ValueError("This job is not yours.")
+    if r["paid"]:
+        raise ValueError("You cannot remove files after the client has paid.")
+    con.execute("DELETE FROM deliveries WHERE id=?", (delivery_id,))
     con.commit()
 
 
@@ -415,6 +552,7 @@ def _delete_job(con, job_id):
         con.execute("UPDATE freelancers SET rating = CASE WHEN rating_count>0 "
                     "THEN rating_sum/rating_count ELSE 3.0 END WHERE id=?", (j["freelancer_id"],))
     con.execute("DELETE FROM messages WHERE job_id=?", (job_id,))
+    con.execute("DELETE FROM deliveries WHERE job_id=?", (job_id,))
     con.execute("DELETE FROM jobs WHERE id=?", (job_id,))
 
 
@@ -434,6 +572,7 @@ def delete_user(con, user_id):
         (user_id, user_id))]
     for jid in ids:
         _delete_job(con, jid)
+    con.execute("DELETE FROM payout_accounts WHERE user_id=?", (user_id,))
     f = con.execute("SELECT id FROM freelancers WHERE user_id=?", (user_id,)).fetchone()
     if f:
         con.execute("DELETE FROM freelancer_skills WHERE freelancer_id=?", (f["id"],))

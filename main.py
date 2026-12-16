@@ -567,9 +567,34 @@ def main(page: ft.Page):
 
         # ---- payment (recorded in SkillLink; money moves through the method the client picks) ----
         def pay_modal(j):
-            method = dropdown("Payment method", [Opt(m) for m in db.PAY_METHODS], db.PAY_METHODS[0], 400)
+            accounts = db.payout_for_job(con, user["id"], j["id"])
+            avail = [m for m in db.PAY_METHODS if m == "Cash" or m in accounts]
+            method = dropdown("Payment method", [Opt(m) for m in avail], avail[0], 400)
             ref = field("Reference number (not needed for cash)", 400)
             note = ft.Column(spacing=0)
+            details = ft.Column(spacing=2)
+
+            def show_details(e=None):
+                a = accounts.get(method.value)
+                if method.value == "Cash":
+                    details.controls = [T("Pay in cash directly to the freelancer.", 12, color=MUTED)]
+                elif a:
+                    lines = [T("Send the money to:", 12, color=MUTED), T(a["account_name"], 15, True),
+                             T(a["account_number"], 16, True, PRIMARY)]
+                    if a["bank_name"]:
+                        lines.insert(2, T(a["bank_name"], 13))
+                    details.controls = lines
+                if e is not None:
+                    page.update()
+
+            method.on_select = show_details if hasattr(method, "on_select") else None
+            try:
+                method.on_change = show_details
+            except Exception:
+                pass
+            show_details()
+            no_acc = [] if len(avail) > 1 else [T(j["freelancer_name"] + " has not added GCash, Maya or bank details "
+                                                  "yet. Ask in the chat, or pay in cash.", 12, color=MUTED)]
 
             def confirm(e=None):
                 try:
@@ -584,9 +609,10 @@ def main(page: ft.Page):
                 ft.Row([icon_circle("PAYMENTS_OUTLINED", GOLD, NAVY_FIXED, 44), T("Pay " + j["freelancer_name"], 18, True)],
                        spacing=12),
                 T(f"Amount: ₱{j['budget']:.0f}  ·  {j['skill'].title()}", 15, True),
-                T("Send the money to the freelancer using the method below, then enter the reference number "
+                T("Choose a method, send the money to the account shown, then enter the reference number "
                   "so SkillLink can record that this job is paid.", 12, color=MUTED),
-                method, ref, note,
+                method, ft.Container(content=details, bgcolor=SURFACE2, border_radius=10, padding=12, width=400),
+                *no_acc, ref, note,
                 ft.Row([button("Cancel", close_modal, "soft", width=110),
                         button("Confirm payment", confirm, "gold", width=190, icon="CHECK")],
                        alignment=END, spacing=10)], spacing=14), padding=24, width=440)
@@ -596,9 +622,103 @@ def main(page: ft.Page):
             page.update()
 
         def pay_pill(j):
-            if j["paid"]:
+            if j["paid"] and j["pay_confirmed"]:
                 return pill(f"Paid · {j['pay_method']}", NAVY, WHITE)
+            if j["paid"]:
+                return pill("Payment sent · waiting for confirmation", GOLD, NAVY_FIXED)
             return pill("Unpaid", BORDER, MUTED)
+
+        # ---- delivered work: the freelancer uploads it, the client can download it only after paying ----
+        def human_size(n):
+            return f"{n / 1024:.0f} KB" if n < 1024 * 1024 else f"{n / 1024 / 1024:.1f} MB"
+
+        def files_box(j, role):
+            files = db.list_deliveries(con, user["id"], j["id"])
+            slot = new_slot()
+            unlocked = bool(j["paid"] and j["pay_confirmed"])
+
+            async def upload(e=None):
+                try:
+                    picked = await get_picker().pick_files(allow_multiple=False, with_data=True)
+                except Exception as err:
+                    return say(slot, f"Could not open the file picker: {err}")
+                if not picked:
+                    return
+                f = picked[0]
+                data = getattr(f, "bytes", None)
+                if not data and getattr(f, "path", None):
+                    try:
+                        with open(f.path, "rb") as fh:
+                            data = fh.read()
+                    except OSError:
+                        data = None
+                try:
+                    db.add_delivery(con, user["id"], j["id"], f.name, data or b"")
+                except ValueError as err:
+                    return say(slot, str(err))
+                flash["msg"] = "Work uploaded. The client can download it after paying."
+                switch(current["tab"])
+
+            def remove(e=None, i=0):
+                try:
+                    db.delete_delivery(con, user["id"], i)
+                except ValueError as err:
+                    return say(slot, str(err))
+                switch(current["tab"])
+
+            async def download(e=None, i=0):
+                try:
+                    name, data = db.get_delivery(con, user["id"], i)
+                except ValueError as err:
+                    return say(slot, str(err))
+                try:
+                    saved = await get_picker().save_file(file_name=name, src_bytes=data)
+                except Exception as err:
+                    return say(slot, f"Could not save the file: {err}")
+                if saved:                                   # desktop window: write the file where the user chose
+                    try:
+                        with open(saved, "wb") as fh:
+                            fh.write(data)
+                    except OSError as err:
+                        return say(slot, f"Could not save the file: {err}")
+                say(slot, "Download started.", True)
+
+            rows = []
+            for d in files:
+                label = ft.Column([T(d["filename"], 13, True), T(human_size(d["size"]), 11, color=MUTED)],
+                                  spacing=0, expand=True)
+                if role == "freelancer":
+                    acts = [button("Download", lambda e, i=d["id"]: page.run_task(download, e, i), "soft", 120,
+                                   "DOWNLOAD", 10)]
+                    if not j["paid"]:
+                        acts.append(button("Remove", lambda e, i=d["id"]: remove(e, i), "soft", 110,
+                                           "DELETE_OUTLINE", 10))
+                elif unlocked:
+                    acts = [button("Download", lambda e, i=d["id"]: page.run_task(download, e, i), "gold", 130,
+                                   "DOWNLOAD", 10)]
+                else:
+                    acts = [pill("Locked", BORDER, MUTED)]
+                rows.append(ft.Container(content=ft.Row([ft.Icon(ft.Icons.INSERT_DRIVE_FILE_OUTLINED, color=MUTED),
+                                                         label] + acts, spacing=10, vertical_alignment=VCENTER),
+                                         padding=10, border_radius=10, bgcolor=FIELD))
+            if role == "freelancer":
+                head = T("Your finished work", 13, True)
+                hint = T("The client sees the file names but can download them only after paying and after you "
+                         "confirm the payment. Up to 5 files, 5 MB each.", 11, color=MUTED)
+                tail = button("Upload work", upload, "primary", 160, "UPLOAD_FILE", 10)
+            else:
+                head = T("Delivered work", 13, True)
+                if not files:
+                    hint = T("The freelancer has not uploaded the work yet.", 11, color=MUTED)
+                elif unlocked:
+                    hint = T("Payment confirmed. You can download your files.", 11, color=MUTED)
+                elif j["paid"]:
+                    hint = T("Waiting for the freelancer to confirm your payment. Then the files unlock.", 11, color=MUTED)
+                else:
+                    hint = T("Pay for this job to unlock the download.", 11, color=MUTED)
+                tail = None
+            body = [head, hint] + rows + ([tail] if tail else []) + [slot]
+            return ft.Container(content=ft.Column(body, spacing=8), bgcolor=SURFACE2, border_radius=10, padding=14)
 
         # ---- profile photo (clients and freelancers) ----
         def photo_card():
@@ -905,6 +1025,8 @@ def main(page: ft.Page):
                     parts.append(ft.Row([stars(j["rating"], 18), T("Your rating", 12, color=MUTED)], spacing=8))
                     if j["review"]:
                         parts.append(T("“" + j["review"] + "”", 13, color=MUTED, italic=True))
+                if s in ("accepted", "done"):
+                    parts.append(files_box(j, "client"))
                 actions = []
                 if s != "declined":
                     n_new = unread.get(j["id"], 0)
@@ -971,6 +1093,56 @@ def main(page: ft.Page):
                                         spacing=10)))
             return ft.Column(items, spacing=20)
 
+        def payout_card():
+            saved = db.my_payouts(con, user["id"])
+            pslot = new_slot()
+            pm = dropdown("Method", [Opt(x) for x in db.ACCOUNT_METHODS], db.ACCOUNT_METHODS[0], 200)
+            pname = field("Account name", 260, max_length=60)
+            pnum = field("Account number", 260, max_length=30)
+            pbank = field("Bank name", 260, max_length=40)
+
+            def sync(e=None):
+                a = saved.get(pm.value)
+                pname.value = a["account_name"] if a else user["full_name"]
+                pnum.value = a["account_number"] if a else ""
+                pbank.value = a["bank_name"] if a else ""
+                pbank.visible = pm.value == "Bank transfer"
+                if e is not None:
+                    page.update()
+
+            def save_pay(e=None):
+                try:
+                    db.set_payout(con, user["id"], pm.value, pname.value, pnum.value, pbank.value)
+                except ValueError as err:
+                    return say(pslot, str(err))
+                flash["msg"] = f"{pm.value} details saved."
+                switch("My Profile")
+
+            def drop(e=None, m=""):
+                db.remove_payout(con, user["id"], m)
+                flash["msg"] = f"{m} details removed."
+                switch("My Profile")
+
+            pm.on_change = sync
+            try:
+                pm.on_select = sync
+            except Exception:
+                pass
+            sync()
+            rows = [ft.Container(content=ft.Row([
+                ft.Column([T(m, 13, True), T(a["account_name"] + "  ·  " + a["account_number"] +
+                                              (("  ·  " + a["bank_name"]) if a["bank_name"] else ""), 12, color=MUTED)],
+                          spacing=0, expand=True),
+                button("Remove", lambda e, m=m: drop(e, m), "soft", 110, "DELETE_OUTLINE", 10)], spacing=10),
+                padding=10, border_radius=10, bgcolor=FIELD) for m, a in saved.items()]
+            return card(ft.Column([
+                T("Where do you want to be paid?", 16, True),
+                T("Clients see these details only after you accept their job, so they know where to send the "
+                  "money. They are never shown in search results or on your public profile.", 12, color=MUTED),
+                *(rows or [T("No payment details yet. Add at least one so clients can pay you.", 12, color=MUTED)]),
+                ft.Row([pm, pname], spacing=12, wrap=True), ft.Row([pnum, pbank], spacing=12, wrap=True), pslot,
+                button("Save payment details", save_pay, "primary", 240, "SAVE", 13)], spacing=12))
+
         def profile_view():
             prof = db.get_freelancer(con, user["id"])
             jobs = db.jobs_for_freelancer(con, user["id"])
@@ -1032,7 +1204,7 @@ def main(page: ft.Page):
                                    *[ft.Row([ft.Container(content=cb, width=250), pr], spacing=12)
                                      for cb, pr in boxes.values()],
                                    button("Save profile", save, "primary", 200, "SAVE", 13)], spacing=12))
-            return ft.Column([slot] + top_parts + [photo_card(), form], spacing=20)
+            return ft.Column([slot] + top_parts + [photo_card(), payout_card(), form], spacing=20)
 
         def client_profile_view():
             acc = db.get_account(con, user["id"])
@@ -1084,6 +1256,14 @@ def main(page: ft.Page):
                 flash["msg"] = msg
                 switch("Job Requests")
 
+            def confirm_pay(i):
+                try:
+                    db.confirm_payment(con, user["id"], i)
+                except ValueError as err:
+                    return say(slot, str(err))
+                flash["msg"] = "Payment confirmed. The client can now download the work."
+                switch("Job Requests")
+
             def job_card(j):
                 parts = [ft.Row([avatar(j["client_name"], 44, j["client_id"]),
                                  ft.Column([T(j["client_name"], 16, True),
@@ -1108,6 +1288,8 @@ def main(page: ft.Page):
                                  if j["rating"] else T("Completed. Waiting for the client's rating.", 12, color=MUTED))
                     if j["review"]:
                         parts.append(T("“" + j["review"] + "”", 13, color=MUTED, italic=True))
+                if s in ("accepted", "done"):
+                    parts.append(files_box(j, "freelancer"))
                 actions = []
                 if s != "declined":
                     n_new = unread.get(j["id"], 0)
@@ -1116,6 +1298,12 @@ def main(page: ft.Page):
                                           "CHAT_BUBBLE_OUTLINE", 10))
                 if s in ("accepted", "done"):
                     actions.append(pay_pill(j) if j["paid"] else T("Waiting for the client's payment", 12, color=MUTED))
+                    if j["paid"] and not j["pay_confirmed"]:
+                        actions.append(button("Confirm payment received", lambda e, i=j["id"]: confirm_pay(i),
+                                              "gold", 240, "VERIFIED_OUTLINED", 10))
+                        parts.append(T(f"The client says they paid ₱{j['budget']:.0f} by {j['pay_method']}"
+                                       + (f" (ref {j['pay_ref']})" if j["pay_ref"] else "")
+                                       + ". Check that the money arrived, then confirm.", 12, color=MUTED))
                 if actions:
                     parts.append(ft.Row(actions, spacing=10, vertical_alignment=VCENTER))
                 return card(ft.Column(parts, spacing=12))

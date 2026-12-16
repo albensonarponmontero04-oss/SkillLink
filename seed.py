@@ -28,6 +28,9 @@ def seed_if_empty(con):
         con.execute("UPDATE freelancers SET rating_sum=?, rating_count=?, rating=? WHERE id=?",
                     (rsum, rcount, rsum / rcount, fid))
         ids[name] = fid
+        # demo payment details (fake numbers) so the Pay screen has something to show
+        db.set_payout(con, uid, "GCash", name, "0917 000 " + f"{len(ids):04d}")
+        db.set_payout(con, uid, "Bank transfer", name, "0012 3456 " + f"{len(ids):02d}", "Demo Bank")
     con.commit()
 
     # sample jobs so "My Jobs" is not empty
